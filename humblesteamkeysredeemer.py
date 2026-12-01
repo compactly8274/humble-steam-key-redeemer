@@ -14,6 +14,7 @@ import re
 import sys
 import traceback
 import html
+import calendar
 import unicodedata
 import webbrowser
 from base64 import b64encode
@@ -530,6 +531,20 @@ var done = arguments[arguments.length-1];
 fetch("https://www.humblebundle.com/home/library").then(r => {done(!r.redirected)})
 '''
 
+def _humble_login_probe(session):
+    # The library-page fetch once raced the page navigating and answered
+    # "Document was unloaded", killing the whole run (Nov 2026). The probe is
+    # retryable by nature: same page, same question, nothing sent.
+    for attempt in (1, 2):
+        try:
+            return session.execute_async_script(is_logged_in)
+        except WebDriverException as e:
+            transient = "unloaded" in str(e).lower() or "timeout" in str(e).lower()
+            if attempt == 2 or not transient:
+                raise
+            log(f"humble login probe transient failure ({type(e).__name__}: {str(e)[:120]}); retrying")
+            time.sleep(5)
+
 def verify_logins_session(session):
     # Returns [humble_status, steam_status]
     if type(session) is requests.Session:
@@ -541,7 +556,7 @@ def verify_logins_session(session):
         )
         return [False,loggedin]
     else:
-        return [session.execute_async_script(is_logged_in),False]
+        return [_humble_login_probe(session),False]
 
 def do_login(driver,payload):
         auth,login_json = perform_post(driver,HUMBLE_LOGIN_API,payload)
@@ -650,13 +665,35 @@ def steam_login():
         return r
 
     # Saved state doesn't work, prompt user to sign in.
-    s_username = input("Steam Username: ")
-    user = wa.WebAuth(s_username)
     try:
-        session = user.cli_login()
-    except wa.WebAuthException as e:
-        print("")
-        print(f"Could not sign in to Steam: {e}")
+        s_username = input("Steam Username: ")
+    except EOFError:
+        # Scheduled runs have no stdin, and the auth-refusal patch only covers
+        # real API answers; exit cleanly instead of a bare traceback.
+        print("No stdin available to sign in, and the saved Steam session was rejected.")
+        log("steam_login: cannot prompt for a username (stdin closed)")
+        sys.exit(1)
+    user = wa.WebAuth(s_username)
+    # Network failures during the auth handshake (Steam 5xx, connection drops)
+    # are transient; credential refusals surface as WebAuthException above and
+    # must NOT be retried.
+    session = None
+    for attempt in (1, 2, 3):
+        try:
+            session = user.cli_login()
+            break
+        except wa.WebAuthException as e:
+            print("")
+            print(f"Could not sign in to Steam: {e}")
+            log(f"steam login refused: {e}")
+            sys.exit(1)
+        except requests.RequestException as e:
+            log(f"steam login attempt {attempt}: network hiccup {type(e).__name__}: {e}")
+            print(f"Steam sign-in hit a network error ({type(e).__name__}); retrying in {10 * attempt}s ({attempt}/3).")
+            time.sleep(10 * attempt)
+    if session is None:
+        print("Steam sign-in failed after 3 network retries.")
+        log("steam login: gave up after 3 network retries")
         sys.exit(1)
     export_cookies(".steamcookies", session)
     return session
@@ -892,6 +929,34 @@ def write_key(code, key):
     log(f"key result: code={code} file={filename} name={human_name!r}")
 
 
+def read_recorded_history():
+    """(values, entries, errored_names) recorded by earlier runs.
+
+    One scan of errored/already_owned/redeemed.csv shared by the auto-redeem
+    filter and --reveal-choice. errored.csv ALSO keeps the raw recorded titles:
+    legacy 3-column rows carry no key values and no keyindex, so entry matching
+    never saw them and dead products burned redeem attempts on every run.
+    """
+    seen_key_values = set()
+    seen_entries = set()
+    seen_errored_names = set()
+    for filter_file in ("errored.csv", "already_owned.csv", "redeemed.csv"):
+        try:
+            with open(filter_file, "r", encoding="utf-8-sig", newline="") as f:
+                for row in csv.reader(f):
+                    if not row or row[0].strip() == "gamekey":
+                        continue
+                    if len(row) > 2 and row[2].strip():
+                        seen_key_values.add(row[2].strip())
+                    if len(row) > 3 and row[3].strip():
+                        seen_entries.add((row[0].strip(), row[3].strip()))
+                    if filter_file == "errored.csv" and len(row) > 1 and row[1].strip():
+                        seen_errored_names.add(row[1].strip().lower())
+        except FileNotFoundError:
+            pass
+    return seen_key_values, seen_entries, seen_errored_names
+
+
 def prompt_skipped(skipped_games):
     user_filtered = []
     with open("skipped.txt", "w", encoding="utf-8-sig") as file:
@@ -922,13 +987,22 @@ def prompt_skipped(skipped_games):
     return user_requested
 
 
-def prompt_yes_no(question):
+def prompt_yes_no(question, default=False):
+    # A scheduled run has no stdin: an EOFError here used to kill the whole
+    # run (the Oct 2026 failure). Answering with the safe default keeps it
+    # alive; callers below default to False, so "no" is always the fallback
+    # and a declined plan simply stays in the pool for the next run.
     ans = None
     answers = ["y","n"]
     while ans not in answers:
         prompt = f"{question} [{'/'.join(answers)}] "
 
-        ans = input(prompt).strip().lower()
+        try:
+            ans = input(prompt).strip().lower()
+        except EOFError:
+            print(f"\n{prompt}no input (stdin closed) -- using default: {'y' if default else 'n'}")
+            log("prompt got EOF; using the default answer")
+            ans = "y" if default else "n"
         if ans not in answers:
             print(f"{ans} is not a valid answer")
             continue
@@ -1037,15 +1111,54 @@ def steam_json(steam_session, url, what, **kwargs):
     try:
         return resp.json()
     except ValueError:
-        preview = " ".join(resp.text[:200].split())
-        print(f"Error: {what} was not JSON (HTTP {resp.status_code}). Body: {preview}")
-        return None
+        # One free retry on a bad body: the empty/HTML reply is a one-off, and
+        # a GET retried seconds later is safe. Callers doing writes never come
+        # through here.
+        log(f"{what}: non-JSON body (HTTP {resp.status_code}); retrying once")
+        time.sleep(5)
+        try:
+            resp = steam_session.get(url, **kwargs)
+        except requests.RequestException as e:
+            print(f"Error: retry for {what} failed: {e}")
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            preview = " ".join(resp.text[:200].split())
+            print(f"Error: {what} was not JSON (HTTP {resp.status_code}). Body: {preview}")
+            return None
 
 
 # The full catalogue (appid -> store name) from the last catalogue fetch. The
 # redeem/verify/export paths reuse it to resolve titles Humble ships without a
 # steam_app_id -- exactly the keys a dead lookup cannot see.
 _STEAM_CATALOG_CACHE = {}
+
+# On-disk mirror of the catalogue, so one Steam hiccup (the empty-body replies
+# that killed early runs) can no longer blind the store-name ownership gate
+# for a whole run.
+CATALOG_CACHE_FILE = "steam_catalog_cache.json"
+CATALOG_CACHE_MIN_APPS = 200000
+
+
+def load_catalog_cache():
+    """(appid -> name, age seconds) from the last good on-disk catalogue."""
+    try:
+        age = max(0, int(time.time() - os.path.getmtime(CATALOG_CACHE_FILE)))
+    except OSError:
+        return None, 0
+    try:
+        with open(CATALOG_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        log(f"{CATALOG_CACHE_FILE} unreadable: {e}")
+        return None, 0
+    if not isinstance(data, dict) or len(data) < CATALOG_CACHE_MIN_APPS:
+        log(f"{CATALOG_CACHE_FILE} unusable ({len(data) if isinstance(data, dict) else type(data).__name__} entries)")
+        return None, 0
+    # json round-trips integer dict keys as strings, and the ownership gate
+    # compares against integer app ids, so coerce back on the way in.
+    return {int(k): v for k, v in data.items() if str(k).isdigit()}, age
 
 
 def last_steam_catalog():
@@ -1102,12 +1215,12 @@ def fetch_steam_catalog(steam_session, api_key):
 
     print("Fetching the Steam catalogue (this takes a few moments)...")
     catalog = {}
+    incomplete = False
     while True:
         body = steam_json(steam_session, STEAM_APP_LIST_API, "the Steam app list", params=params)
         if body is None:
-            print("Could not fetch the Steam catalogue; falling back to per-title lookups.")
-            print(f"If your key is wrong or expired, fix or delete {STEAM_API_KEY_FILE}.")
-            return None
+            incomplete = True
+            break
 
         response = body.get("response", {})
         page = response.get("apps", [])
@@ -1121,10 +1234,34 @@ def fetch_steam_catalog(steam_session, api_key):
             break
         params["last_appid"] = response.get("last_appid", params["last_appid"])
 
-    print(f"Fetched {len(catalog)} apps from the Steam catalogue.")
-    log(f"catalogue fetched: {len(catalog)} apps")
+    print(f"Fetched {len(catalog)} apps from the Steam catalogue" + (" (incomplete)." if incomplete else "."))
+    log(f"catalogue fetched: {len(catalog)} apps" + (" (incomplete)" if incomplete else ""))
     _STEAM_CATALOG_CACHE.clear()
     _STEAM_CATALOG_CACHE.update(catalog)
+    if not incomplete and len(catalog) >= CATALOG_CACHE_MIN_APPS:
+        try:
+            with open(CATALOG_CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(catalog, f)
+            log(f"catalogue cached to {CATALOG_CACHE_FILE}")
+        except OSError as e:
+            log(f"could not write {CATALOG_CACHE_FILE}: {e}")
+
+    if len(catalog) < CATALOG_CACHE_MIN_APPS:
+        # The fetch never produced a usable catalogue: fall back to the last
+        # good on-disk copy. A partial catalogue still fills the in-memory
+        # cache above (exact app-id matching is unaffected), so only a
+        # (near-)empty result falls back here.
+        cached, age = load_catalog_cache()
+        if cached:
+            print(f"Using the on-disk catalogue from {age // 86400}d ago ({len(cached)} apps); rerun for a fresh one.")
+            log(f"catalogue fetch incomplete; on-disk fallback: {len(cached)} apps, age {age}s")
+            _STEAM_CATALOG_CACHE.clear()
+            _STEAM_CATALOG_CACHE.update(cached)
+            return cached
+        print("Could not fetch the Steam catalogue; falling back to per-title lookups.")
+        print(f"If your key is wrong or expired, fix or delete {STEAM_API_KEY_FILE}.")
+        log("catalogue fetch failed with no usable on-disk cache")
+        return None
     return catalog
 
 
@@ -1808,9 +1945,17 @@ def redeem_steam_keys(humble_session, humble_keys):
         print("About to attempt redeeming these keys:")
         for planned in unownedgames:
             print(f"    - {key_title(planned)}")
-        reply = input(
-            f"Proceed with {len(unownedgames)} attempts? [y/N] (pass --yes to skip this prompt) "
-        ).strip().lower()
+        log(f"attempt plan presented: {len(unownedgames)} keys listed")
+        reply = ""
+        try:
+            reply = input(
+                f"Proceed with {len(unownedgames)} attempts? [y/N] (pass --yes to skip this prompt) "
+            ).strip().lower()
+        except EOFError:
+            # Scheduled runs have no stdin; unattended means unattempted.
+            # Re-run with --yes to hand the plan over without a console.
+            log("attempt plan gate: stdin closed (EOF); treated as a decline")
+            print("\nNo input available (stdin closed); treated as a decline. Pass --yes to proceed unattended.")
         if reply not in ("y", "yes"):
             print("No attempts made. These keys stay in the pool for the next run.")
             log("redeem_steam_keys: attempt plan declined; no attempts made")
@@ -2156,6 +2301,163 @@ def export_mode(humble_session,order_details):
     print(f"Exported to {filename}")
 
 
+REVEAL_CHOICE_REPORT = "revealed_choice.csv"
+
+
+def list_choice_months(order_details):
+    """Choice orders only, newest first (the same signal the chooser keys off)."""
+    months = [o for o in order_details if "choice_url" in o.get("product", {})]
+    months.sort(key=lambda m: str(m.get("created", "")), reverse=True)
+    return months
+
+
+def _month_needles(needle):
+    """Match variants for a --reveal-choice filter.
+
+    Humble's Choice pages are named like "november-2026"; "2026-11" should
+    reach the same month, so numeric forms also expand to a spelled-month
+    variant in both orders. Anything that is not a year-month number matches
+    literally as typed.
+    """
+    needle = needle.strip().lower()
+    match = (
+        re.search(r"(\d{4})[-_](\d{1,2})\b", needle)
+        or re.search(r"(\d{1,2})[-_](\d{4})\b", needle)
+    )
+    variants = [needle]
+    if match:
+        year_part, other = match.group(1), match.group(2)
+        month_number = int(other) if len(year_part) == 4 else int(year_part)
+        if 1 <= month_number <= 12:
+            month_name = calendar.month_name[month_number].lower()
+            if len(year_part) == 4:
+                variants.append(f"{year_part}-{month_name}")
+                variants.append(f"{month_name}-{year_part}")
+            else:
+                variants.append(f"{other}-{month_name}")
+                variants.append(f"{month_name}-{other}")
+    return variants
+
+
+def reveal_choice_keys(humble_session, order_details, month_filter, assume_yes=False):
+    """Reveal (allocate) the Steam keys inside Humble Choice orders.
+
+    Choice keys are the most exposed key stock on Humble: Humble allocates a
+    key to the account only at reveal, publishers add retroactive expirations,
+    and pools go "temporarily exhausted" without notice. The auto-redeem flow
+    deliberately skips keys of games Steam already owns (their gift links are
+    preserved by design), so owned titles in a Choice month would otherwise
+    stay unrevealed forever. This mode reveals and records those keys; the
+    ability to claim gift links for the revealed titles is given up.
+    """
+    months = list_choice_months(order_details)
+    if month_filter:
+        needles = _month_needles(month_filter)
+
+        def _filter_match(m):
+            product = m["product"]
+            hay = " ".join(
+                str(product.get(k, "")).lower()
+                for k in ("choice_url", "human_name", "machine_name")
+            )
+            return any(n in hay for n in needles)
+
+        months = [m for m in months if _filter_match(m)]
+    if not months:
+        print(f"No Humble Choice months matched ({month_filter or 'all months'}).")
+        log("reveal-choice: no matching Choice months")
+        return
+
+    handled_values, handled_entries, handled_errored_names = read_recorded_history()
+    plan = []
+    plan_month_of = {}
+    unchosen = []
+    for month in months:
+        product = month.get("product", {})
+        month_name = product.get("human_name") or product.get("choice_url", "?")
+        if month.get("choices_remaining", 0):
+            # Content nobody has chosen yet has no keys to reveal; the chooser
+            # mode is the tool for that (and can auto-redeem right after).
+            unchosen.append(month_name)
+            continue
+        for tpk in find_dict_keys(month, "steam_app_id", True):
+            if tpk.get("is_gift"):
+                continue
+            if "redeemed_key_val" in tpk:
+                continue
+            if tpk.get("redeemed_key_val") in handled_values and tpk.get("redeemed_key_val"):
+                continue
+            keyindex = tpk.get("keyindex")
+            if keyindex is not None and (str(tpk.get("gamekey")), str(keyindex)) in handled_entries:
+                continue
+            if key_title(tpk).strip().lower() in handled_errored_names:
+                continue
+            plan.append(tpk)
+            plan_month_of[id(tpk)] = month_name
+
+    if not plan:
+        if unchosen:
+            print(
+                "No unrevealed Steam keys in the matched Choice orders, but these months "
+                "have unchosen content (no keys exist until you pick the games; run mode [3] to choose):"
+            )
+            for month_name in unchosen:
+                print(f"  - {month_name}")
+        else:
+            print("Every Steam key in the matched Choice orders is already revealed.")
+        log("reveal-choice: nothing unrevealed to do")
+        return
+
+    per_month = {}
+    for tpk in plan:
+        per_month.setdefault(plan_month_of[id(tpk)], []).append(tpk)
+    print(f"{len(plan)} unrevealed Steam key(s) in the matched Choice orders:")
+    for month_name, keys in per_month.items():
+        print(f"  {month_name}: {len(keys)}")
+        for tpk in keys:
+            print(f"    - {key_title(tpk)}")
+    if unchosen:
+        print("Months with unchosen content (no keys exist until the games are chosen; run mode [3] for those):")
+        for month_name in unchosen:
+            print(f"  - {month_name}")
+    print("Revealing allocates the real keys to your account permanently; gift links for these titles cannot be created afterwards.")
+    if not assume_yes and not prompt_yes_no(f"Reveal these {len(plan)} key(s) now?"):
+        log("reveal-choice: declined at the plan gate")
+        return
+
+    new_report = (
+        not os.path.exists(REVEAL_CHOICE_REPORT)
+        or os.path.getsize(REVEAL_CHOICE_REPORT) == 0
+    )
+    handle = _open_output_file(REVEAL_CHOICE_REPORT, newline="")
+    writer = csv.writer(handle)
+    if new_report:
+        writer.writerow(["gamekey", "human_name", "redeemed_key_val", "keyindex", "month"])
+
+    revealed = 0
+    failed = 0
+    for tpk in plan:
+        title = key_title(tpk)
+        print(title)
+        value = redeem_humble_key(humble_session, tpk)
+        if not value:
+            # redeem_humble_key already printed and logged the exact reason.
+            failed += 1
+            time.sleep(REDEEM_DELAY)
+            continue
+        writer.writerow([
+            tpk.get("gamekey"), title, value,
+            tpk.get("keyindex"), plan_month_of[id(tpk)],
+        ])
+        handle.flush()
+        revealed += 1
+        log(f"reveal-choice: revealed {title!r} ({plan_month_of[id(tpk)]})")
+        time.sleep(REDEEM_DELAY)
+
+    print(f"Done: {revealed} revealed, {failed} failed. Details: {REVEAL_CHOICE_REPORT} and error.log.")
+    log(f"reveal-choice finished: revealed {revealed}, failed {failed} of {len(plan)}")
+
+
 def choose_games(humble_session,choice_month_name,identifier,chosen):
     for choice in chosen:
         display_name = choice["display_item_machine_name"]
@@ -2337,6 +2639,24 @@ def main():
     order_details = driver.execute_async_script(getHumbleOrders.replace('%optional%',''))
     order_details = require_humble_orders(order_details, "the whole run")
 
+    if "--reveal-choice" in sys.argv:
+        # Targeted key-stock protection: reveal (allocate) the unrevealed
+        # Steam keys inside Humble Choice orders -- normally the ones the
+        # auto-redeem flow skips forever because the game is already owned.
+        # An optional value narrows to one month: --reveal-choice 2026-11 or
+        # --reveal-choice november. --yes skips the confirm prompt.
+        idx = sys.argv.index("--reveal-choice")
+        month_filter = None
+        if len(sys.argv) > idx + 1 and not sys.argv[idx + 1].startswith("--"):
+            month_filter = sys.argv[idx + 1]
+        cls()
+        reveal_choice_keys(
+            driver, order_details, month_filter,
+            assume_yes="--yes" in sys.argv,
+        )
+        close_output_files()
+        return
+
     if "--verify" in sys.argv:
         desired_mode = "4"
     else:
@@ -2362,30 +2682,26 @@ def main():
     # these files are matched per entry. Filtering on gamekey alone discarded every
     # other game in any order that had a single result recorded -- with bundle
     # orders holding dozens of games, that quietly hid hundreds of keys.
-    filters = ["errored.csv", "already_owned.csv", "redeemed.csv"]
     original_length = len(steam_keys)
-    seen_key_values = set()
-    seen_entries = set()
-    for filter_file in filters:
-        try:
-            with open(filter_file, "r", encoding="utf-8-sig", newline="") as f:
-                for row in csv.reader(f):
-                    if not row or row[0].strip() == "gamekey":
-                        continue
-                    if len(row) > 2 and row[2].strip():
-                        seen_key_values.add(row[2].strip())
-                    if len(row) > 3 and row[3].strip():
-                        seen_entries.add((row[0].strip(), row[3].strip()))
-        except FileNotFoundError:
-            pass
+    seen_key_values, seen_entries, seen_errored_names = read_recorded_history()
 
     def already_handled(key):
         value = key.get("redeemed_key_val")
         if value and value in seen_key_values:
             return True
         keyindex = key.get("keyindex")
-        if keyindex is not None:
-            return (str(key.get("gamekey")), str(keyindex)) in seen_entries
+        if keyindex is not None and (str(key.get("gamekey")), str(keyindex)) in seen_entries:
+            return True
+        # Legacy errored.csv rows (written before the keyindex column) carry no
+        # key value and no keyindex, so entry matching never saw them and dead
+        # products burned redeem attempts on every run. Match those by recorded
+        # title; same-product keys in other bundles share the product's fate,
+        # and a title collision can only skip a key that would have errored the
+        # same way. (errored.csv only: already_owned answers must stay per-key,
+        # because one bundle's key can redeem content another bundle's could
+        # not.)
+        if key_title(key).strip().lower() in seen_errored_names:
+            return True
         return False
 
     steam_keys = [key for key in steam_keys if not already_handled(key)]

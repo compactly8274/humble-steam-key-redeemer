@@ -33,6 +33,29 @@ that you in fact do not own. Nothing is redeemed in this mode; run it
 with no login prompt at all when the Web API key + SteamID64 pair is set.
 from the menu or with `python humblesteamkeysredeemer.py --verify`.
 
+### Reveal Choice keys
+
+Humble allocates a Choice key to the account only when the key is **revealed**,
+and publishers increasingly retroactively expire keys (and let pools go
+"temporarily exhausted"), so keys still hidden behind the "Reveal" button are
+the most at-risk stock in the account. The auto-redeem flow intentionally
+skips keys whose game Steam already owns (to preserve their gift links), which
+means owned titles in a Choice month would stay unrevealed forever.
+
+```
+python humblesteamkeysredeemer.py --reveal-choice            # every Choice month
+python humblesteamkeysredeemer.py --reveal-choice 2026-11    # one month
+python humblesteamkeysredeemer.py --reveal-choice 2026-11 --yes   # no prompts
+```
+
+The mode lists what it plans to reveal per month, asks to confirm (`--yes`
+skips that), reveals through the same Humble endpoint as the redeem flow
+(paced like it), and appends each result to `revealed_choice.csv`. Months
+that still have unchosen content are called out instead of revealed: pick
+those games in Choice-chooser mode first. Keys that failed with "temporarily
+exhausted"/"expired" stay listed as retry candidates in `--verify`; removing
+their row from `errored.csv` lets a later run retry.
+
 ### Attempt-gate (avoiding rate-limit burns)
 
 Failed Steam activations ("already owned", dead keys) count against a
